@@ -1,0 +1,120 @@
+name: Publish public client runtime
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Full AutonoLab source commit SHA embedded in the runtime release
+        required: true
+        type: string
+      confirmation:
+        description: 'Type exactly: publish public runtime'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: publish-autonolab-web-runtime
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Verify and publish public runtime
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      IMAGE_NAME: ghcr.io/youssef-imlyhen/autonolab-web-runtime
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate inputs
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          if [ "${{ inputs.confirmation }}" != 'publish public runtime' ]; then
+            echo '::error::Confirmation must exactly match: publish public runtime'
+            exit 1
+          fi
+          if ! printf '%s' "${SOURCE_SHA}" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo '::error::source_sha must be a full lowercase 40-character Git SHA.'
+            exit 1
+          fi
+
+      - name: Download released runtime bundle
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          base="https://github.com/${GITHUB_REPOSITORY}/releases/download/runtime-${SOURCE_SHA}"
+          curl --fail --location --retry 3 --output runtime.tar.gz \
+            "${base}/autonolab-client-runtime-${SOURCE_SHA}.tar.gz"
+          curl --fail --location --retry 3 --output runtime.tar.gz.sha256 \
+            "${base}/autonolab-client-runtime-${SOURCE_SHA}.tar.gz.sha256"
+
+      - name: Verify checksum and provenance
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          expected=$(awk '{print $1}' runtime.tar.gz.sha256)
+          actual=$(sha256sum runtime.tar.gz | awk '{print $1}')
+          test -n "${expected}"
+          test "${actual}" = "${expected}"
+
+          mkdir runtime
+          tar -xzf runtime.tar.gz -C runtime
+          test -f runtime/site/index.html
+          test -f runtime/site/200.html
+          test -f runtime/nginx.client.conf
+          test -f runtime/manifest.json
+
+          manifest_sha=$(node -e "const m=require('./runtime/manifest.json'); process.stdout.write(String(m.source_sha || ''))")
+          manifest_repo=$(node -e "const m=require('./runtime/manifest.json'); process.stdout.write(String(m.source_repository || ''))")
+          test "${manifest_sha}" = "${SOURCE_SHA}"
+          test "${manifest_repo}" = 'youssef-imlyhen/autonolab'
+
+      - name: Log in to GitHub Container Registry
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "${GHCR_TOKEN}" | docker login ghcr.io --username "${GITHUB_ACTOR}" --password-stdin
+
+      - name: Build immutable runtime image
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          docker build \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${SOURCE_SHA}" \
+            --label 'org.opencontainers.image.description=Public Nginx runtime for the AutonoLab static web client' \
+            --tag "${IMAGE_NAME}:${SOURCE_SHA}" \
+            --tag "${IMAGE_NAME}:main" \
+            .
+
+      - name: Push runtime image
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          docker push "${IMAGE_NAME}:${SOURCE_SHA}"
+          docker push "${IMAGE_NAME}:main"
+
+      - name: Verify anonymous pull and immutable labels
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          docker logout ghcr.io
+          docker image rm "${IMAGE_NAME}:${SOURCE_SHA}" "${IMAGE_NAME}:main"
+          docker pull "${IMAGE_NAME}:${SOURCE_SHA}"
+          revision=$(docker image inspect "${IMAGE_NAME}:${SOURCE_SHA}" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')
+          source=$(docker image inspect "${IMAGE_NAME}:${SOURCE_SHA}" --format '{{ index .Config.Labels "org.opencontainers.image.source" }}')
+          test "${revision}" = "${SOURCE_SHA}"
+          test "${source}" = "https://github.com/${GITHUB_REPOSITORY}"
+
+      - name: Record published runtime
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          echo '### Published public AutonoLab runtime' >> "${GITHUB_STEP_SUMMARY}"
+          echo "${IMAGE_NAME}:${SOURCE_SHA}" >> "${GITHUB_STEP_SUMMARY}"
+          echo 'Checksum: verified' >> "${GITHUB_STEP_SUMMARY}"
+          echo 'Anonymous pull: verified' >> "${GITHUB_STEP_SUMMARY}"
